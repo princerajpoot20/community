@@ -6,5 +6,5 @@ profiles:
     close_on_passing: true
     close_on_passing_min_wait: "7 days"
     allowed_voters:
-      teams:
+      users:
         - princerajpoot20
