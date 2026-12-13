@@ -104,6 +104,29 @@ describe('Governance Board vote guard', () => {
       });
     });
 
+    it('does not add the label when GitVote runs /check-vote and ignores the later /vote', async () => {
+      const ctx = setup({ login: 'maintainerBoard', body: '/check-vote\n/vote' });
+
+      expect(await runWith(ctx)).toBe('allowed');
+      expect(ctx.issues.addLabels).not.toHaveBeenCalled();
+      expect(ctx.issues.removeLabel).not.toHaveBeenCalled();
+    });
+
+    it('adds the label for the /vote that GitVote runs after a line it does not accept', async () => {
+      const ctx = setup({ login: 'maintainerBoard', body: '/cancel-vote\ufeff\n/vote' });
+
+      expect(await runWith(ctx)).toBe('allowed');
+      expect(ctx.issues.addLabels).toHaveBeenCalled();
+      expect(ctx.issues.removeLabel).not.toHaveBeenCalled();
+    });
+
+    it('does not change the label when only a lookalike command was written', async () => {
+      const ctx = setup({ login: 'maintainerBoard', body: '/vote\ufeff' });
+
+      expect(await runWith(ctx)).toBe('allowed');
+      expect(ctx.issues.addLabels).not.toHaveBeenCalled();
+    });
+
     it('does not fail when the label to remove does not exist', async () => {
       const ctx = setup({ login: 'maintainerBoard', body: '/cancel-vote' });
       ctx.issues.removeLabel.mockRejectedValue(Object.assign(new Error('Not Found'), { status: 404 }));
@@ -135,6 +158,23 @@ describe('Governance Board vote guard', () => {
       expect(bodies[0]).toContain('@plainTscMember');
       expect(bodies[0]).toContain('only members of the [Governance Board]');
       expect(bodies[0]).toContain('@asyncapi/governance-board');
+      expect(bodies[1]).toBe('/cancel-vote');
+    });
+
+    it('still cancels the vote when the explanation comment cannot be posted, and reports the failure', async () => {
+      const ctx = setup({
+        login: 'plainTscMember',
+        body: '/vote',
+        existingComments: [voteCreatedBy('plainTscMember')],
+      });
+      ctx.issues.createComment
+        .mockRejectedValueOnce(new Error('rate limited')) // the explanation
+        .mockResolvedValue({}); // the /cancel-vote
+
+      await expect(runWith(ctx)).rejects.toThrow('rate limited');
+
+      const bodies = ctx.issues.createComment.mock.calls.map(([arg]) => arg.body);
+      expect(bodies).toHaveLength(2);
       expect(bodies[1]).toBe('/cancel-vote');
     });
 
@@ -182,6 +222,33 @@ describe('Governance Board vote guard', () => {
       await runWith(ctx);
       expect(ctx.github.paginate).toHaveBeenCalledTimes(3);
       expect(ctx.sleep).toHaveBeenCalledTimes(2);
+    });
+
+    it('cancels the vote that GitVote starts when a /cancel-vote lookalike line comes first', async () => {
+      // GitVote does not accept "/cancel-vote" followed by U+FEFF, so it runs the /vote on the next line
+      const ctx = setup({
+        login: 'plainTscMember',
+        body: '/cancel-vote\ufeff\n/vote',
+        existingComments: [voteCreatedBy('plainTscMember')],
+      });
+
+      expect(await runWith(ctx)).toBe('denied');
+      const bodies = ctx.issues.createComment.mock.calls.map(([arg]) => arg.body);
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).toContain('If a vote was started by your comment');
+      expect(bodies[1]).toBe('/cancel-vote');
+    });
+
+    it('cancels the vote started after a /vote that ends with U+0085', async () => {
+      const ctx = setup({
+        login: 'plainTscMember',
+        body: '/vote\u0085',
+        existingComments: [voteCreatedBy('plainTscMember')],
+      });
+
+      expect(await runWith(ctx)).toBe('denied');
+      const bodies = ctx.issues.createComment.mock.calls.map(([arg]) => arg.body);
+      expect(bodies[bodies.length - 1]).toBe('/cancel-vote');
     });
 
     it('only warns on /cancel-vote, because it cannot be prevented', async () => {

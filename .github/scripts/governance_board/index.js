@@ -1,5 +1,5 @@
 const { loadBoardMembers, isBoardMember } = require('./members');
-const { parseVoteCommand } = require('./vote_commands');
+const { detectVoteCommand, selectGitVoteCommand } = require('./vote_commands');
 
 const VOTE_LABEL = 'vote';
 const GITVOTE_BOT = 'git-vote[bot]';
@@ -11,7 +11,7 @@ const BOARD_PAGE_URL = 'https://www.asyncapi.com/community/board';
  * Accounts that are never checked. The bots post `/cancel-vote` themselves (see below) and must
  * not trigger this logic again, which would end up in an endless loop of comments.
  */
-const IGNORED_ACTORS = ['asyncapi-bot-eve', 'asyncapi-bot', GITVOTE_BOT];
+const IGNORED_ACTORS = new Set(['asyncapi-bot-eve', 'asyncapi-bot', GITVOTE_BOT]);
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -56,7 +56,8 @@ async function cancelUnauthorizedVote({ github, core, context, comment, actor, s
   const createdMarker = `**@${actor}** has called for a vote`.toLowerCase();
   const offendingCommentDate = new Date(comment.created_at).getTime();
 
-  for (let attempt = 1; attempt <= pollAttempts; attempt++) {
+  // GitVote needs a moment to create the vote, so ask a few times. Every attempt waits for the previous one.
+  const findVoteCreated = async (attempt) => {
     const comments = await github.paginate(github.rest.issues.listComments, {
       owner,
       repo,
@@ -67,29 +68,29 @@ async function cancelUnauthorizedVote({ github, core, context, comment, actor, s
 
     const voteCreated = comments.find(
       (c) =>
-        c.user &&
-        c.user.login === GITVOTE_BOT &&
+        c.user?.login === GITVOTE_BOT &&
         new Date(c.created_at).getTime() >= offendingCommentDate &&
         c.body.includes('Vote created') &&
         c.body.toLowerCase().includes(createdMarker)
     );
+    if (voteCreated || attempt >= pollAttempts) return voteCreated;
 
-    if (voteCreated) {
-      await github.rest.issues.createComment({ owner, repo, issue_number, body: '/cancel-vote' });
-      core.info(`Vote started by non-board member @${actor} was cancelled (${voteCreated.html_url})`);
-      return true;
-    }
+    await sleep(pollIntervalMs);
+    return findVoteCreated(attempt + 1);
+  };
 
-    if (attempt < pollAttempts) {
-      await sleep(pollIntervalMs);
-    }
+  const voteCreated = await findVoteCreated(1);
+  if (!voteCreated) {
+    core.warning(
+      `No vote created by @${actor} was found, so nothing was cancelled. ` +
+        'GitVote probably rejected the command (for example, because a vote is already in progress).'
+    );
+    return false;
   }
 
-  core.warning(
-    `No vote created by @${actor} was found, so nothing was cancelled. ` +
-      'GitVote probably rejected the command (for example, because a vote is already in progress).'
-  );
-  return false;
+  await github.rest.issues.createComment({ owner, repo, issue_number, body: '/cancel-vote' });
+  core.info(`Vote started by non-board member @${actor} was cancelled (${voteCreated.html_url})`);
+  return true;
 }
 
 /**
@@ -115,12 +116,12 @@ async function run({
   const comment = context.payload.comment;
   const actor = comment.user.login;
 
-  if (comment.user.type === 'Bot' || IGNORED_ACTORS.includes(actor)) {
+  if (comment.user.type === 'Bot' || IGNORED_ACTORS.has(actor)) {
     core.info(`Comment from ${actor} is ignored`);
     return 'ignored';
   }
 
-  const command = parseVoteCommand(comment.body);
+  const command = detectVoteCommand(comment.body);
   if (!command) {
     core.info('Comment has no /vote or /cancel-vote command');
     return 'ignored';
@@ -132,9 +133,12 @@ async function run({
   if (isBoardMember(actor, loadBoardMembers(rootDir))) {
     core.info(`User ✅ @${actor} is a Governance Board member`);
 
-    if (command.type === 'vote') {
+    // The label must follow what GitVote really runs, which can differ from what we detected: for example, in
+    // "/check-vote" followed by "/vote" GitVote runs only the first command, so no vote starts and no label is set.
+    const executed = selectGitVoteCommand(comment.body);
+    if (executed === 'vote') {
       await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [VOTE_LABEL] });
-    } else {
+    } else if (executed === 'cancel-vote') {
       try {
         await github.rest.issues.removeLabel({ owner, repo, issue_number, name: VOTE_LABEL });
       } catch (error) {
@@ -146,15 +150,20 @@ async function run({
   }
 
   core.info(`User ❌ @${actor} is not a Governance Board member`);
-  await github.rest.issues.createComment({
-    owner,
-    repo,
-    issue_number,
-    body: buildDeniedMessage(actor, command),
-  });
-
-  if (command.type === 'vote') {
-    await cancelUnauthorizedVote({ github, core, context, comment, actor, sleep, pollAttempts, pollIntervalMs });
+  try {
+    await github.rest.issues.createComment({
+      owner,
+      repo,
+      issue_number,
+      body: buildDeniedMessage(actor, command),
+    });
+  } finally {
+    // The explanation is only a courtesy, the cancellation is what enforces the rule. So it must run even when
+    // the comment could not be posted (rate limit, permissions, ...). If posting failed, that error is still
+    // thrown after the cancellation, so the workflow run is marked as failed.
+    if (command.type === 'vote') {
+      await cancelUnauthorizedVote({ github, core, context, comment, actor, sleep, pollAttempts, pollIntervalMs });
+    }
   }
 
   return 'denied';
