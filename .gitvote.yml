@@ -7,4 +7,4 @@ profiles:
     close_on_passing_min_wait: "7 days"
     allowed_voters:
       teams:
-        - tsc_members
+        - princerajpoot20
